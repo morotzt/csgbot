@@ -1,0 +1,197 @@
+print("SPUSTIL SE CSG BOT")
+
+import os
+import asyncio
+import json
+import logging
+from datetime import date, datetime, time
+from zoneinfo import ZoneInfo
+
+import discord
+import yfinance as yf
+
+# =========================
+# NASTAVENÍ
+# =========================
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+CHANNEL_ID = 1491401991828672552  # sem vlož ID svého Discord kanálu
+
+TICKER = "CSG.AS"
+DISPLAY_NAME = "Czechoslovak Group (CSG)"
+CURRENCY_SYMBOL = "€"
+
+LOW_THRESHOLD = 23.00
+HIGH_THRESHOLD = 30.00
+
+CHECK_INTERVAL_SECONDS = 60
+
+MARKET_TZ = ZoneInfo("Europe/Amsterdam")
+MARKET_OPEN_TIME = time(9, 0)
+MARKET_CLOSE_TIME = time(17, 30)
+
+STATE_FILE = "csg_bot_state.json"
+
+CLOSED_DATES_2026 = {
+    date(2026, 1, 1),
+    date(2026, 4, 3),
+    date(2026, 4, 6),
+    date(2026, 5, 1),
+    date(2026, 12, 25),
+}
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("bot")
+
+intents = discord.Intents.default()
+client = discord.Client(intents=intents)
+
+DEFAULT_STATE = {
+    "last_zone": None,
+    "last_3h_report_key": None,
+    "last_open_report_date": None,
+    "last_close_report_date": None,
+}
+
+state = DEFAULT_STATE.copy()
+
+
+def load_state():
+    global state
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r") as f:
+            state.update(json.load(f))
+
+
+def save_state():
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f)
+
+
+def get_now_local():
+    return datetime.now(MARKET_TZ)
+
+
+def is_trading_day(dt):
+    if dt.weekday() >= 5:
+        return False
+    if dt.date() in CLOSED_DATES_2026:
+        return False
+    return True
+
+
+def get_zone(price):
+    if price < LOW_THRESHOLD:
+        return "below"
+    if price > HIGH_THRESHOLD:
+        return "above"
+    return "normal"
+
+
+def fetch_price_sync():
+    ticker = yf.Ticker(TICKER)
+
+    try:
+        fi = ticker.fast_info
+        if fi and fi.get("lastPrice"):
+            return float(fi["lastPrice"]), fi.get("currency", "EUR")
+    except Exception:
+        pass
+
+    hist = ticker.history(period="1d", interval="1m")
+    if not hist.empty:
+        return float(hist["Close"].iloc[-1]), "EUR"
+
+    raise Exception("Cena nenalezena")
+
+
+async def fetch_price():
+    return await asyncio.to_thread(fetch_price_sync)
+
+
+async def send(msg):
+    channel = await client.fetch_channel(CHANNEL_ID)
+    await channel.send(msg)
+
+
+async def send_price(title):
+    price, _ = await fetch_price()
+    now = get_now_local().strftime("%H:%M")
+
+    await send(f"📊 **{title}**\n{DISPLAY_NAME}: **{price:.2f} €**\nČas: {now}")
+
+
+async def monitor():
+    await client.wait_until_ready()
+
+    while True:
+        try:
+            price, _ = await fetch_price()
+            zone = get_zone(price)
+
+            if state["last_zone"] is None:
+                state["last_zone"] = zone
+
+            elif zone != state["last_zone"]:
+                if zone == "below":
+                    await send(f"🚨 CSG pod 23 €: {price:.2f} €")
+                elif zone == "above":
+                    await send(f"🚨 CSG nad 30 €: {price:.2f} €")
+                elif zone == "normal":
+                    await send(f"✅ CSG zpět v normálu: {price:.2f} €")
+
+                state["last_zone"] = zone
+                save_state()
+
+            now = get_now_local()
+
+            if (
+                is_trading_day(now)
+                and now.hour == 9
+                and now.minute < 2
+                and state["last_open_report_date"] != str(now.date())
+            ):
+                await send_price("Otevření burzy")
+                state["last_open_report_date"] = str(now.date())
+                save_state()
+
+            if (
+                is_trading_day(now)
+                and now.hour == 17
+                and now.minute >= 30
+                and now.minute < 32
+                and state["last_close_report_date"] != str(now.date())
+            ):
+                await send_price("Zavření burzy")
+                state["last_close_report_date"] = str(now.date())
+                save_state()
+
+            key = f"{now.date()}-{now.hour}"
+            if (
+                now.hour % 3 == 0
+                and now.minute < 2
+                and state["last_3h_report_key"] != key
+            ):
+                await send_price("3h report")
+                state["last_3h_report_key"] = key
+                save_state()
+
+        except Exception as e:
+            print("Chyba:", e)
+
+        await asyncio.sleep(CHECK_INTERVAL_SECONDS)
+
+
+@client.event
+async def on_ready():
+    print(f"Bot přihlášen jako {client.user}")
+    try:
+        channel = await client.fetch_channel(CHANNEL_ID)
+        await channel.send("✅ TEST: CSG bot je online a umí psát do tohoto kanálu.")
+    except Exception as e:
+        print("CHYBA PRI POSLANI TEST ZPRAVY:", e)
+
+    client.loop.create_task(monitor())
+
+
+load_state()
+client.run(DISCORD_TOKEN)
